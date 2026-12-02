@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -27,9 +28,12 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.anatomylens.ar.ArCamera
 import com.example.anatomylens.ar.Rig
 import com.example.anatomylens.ar.Skeleton3D
 import com.example.anatomylens.ar.Vec3
+import com.example.anatomylens.render.filament.FilamentAnatomy
+import com.example.anatomylens.render.filament.FilamentPicker
 import org.json.JSONObject
 import javax.microedition.khronos.egl.EGL10
 import javax.microedition.khronos.egl.EGLConfig
@@ -55,11 +59,38 @@ private fun loadLabels(context: Context): List<MeshLabel> = try {
 }
 
 /**
+ * Display names of model.json "structures", by id: the BodyParts3D names without their side
+ * word, since the one mesh is drawn mirrored for the left side too.
+ */
+fun loadStructureNames(context: Context): List<String> = try {
+    val json = JSONObject(context.assets.open("anatomy/model.json").bufferedReader().use { it.readText() })
+    val arr = json.getJSONArray("structures")
+    List(arr.length()) { i ->
+        arr.getJSONObject(i).getString("name").replace(SIDE_WORD, " ").replace("  ", " ").trim()
+            .replaceFirstChar { it.uppercase() }
+    }
+} catch (e: Exception) {
+    Log.e("MeshOverlay", "Could not read anatomy structures", e)
+    emptyList()
+}
+
+private val SIDE_WORD = Regex("\\b(right|left)\\b", RegexOption.IGNORE_CASE)
+
+/**
  * 3D anatomy over the camera preview: an OpenGL surface with the skinned mesh, plus labels
  * drawn on top. [skeleton] is in view px of this composable.
  *
  * The GL surface is a "media overlay": above the camera preview's own surface, below the
  * app window, so the rest of the Compose UI stays on top of the anatomy.
+ *
+ * With [ar] the surface is the camera view as well: it shows the ARCore camera image behind
+ * the anatomy and runs the camera with the lifecycle, so it must stay in the composition even
+ * when there is no anatomy to draw. [onArLost] is called if ARCore cannot start the camera.
+ * [ar] must not change for one call site.
+ *
+ * With [filament] the anatomy is drawn by Filament ([FilamentAnatomy]) on top of this surface,
+ * which then only shows the camera image (with ARCore) or nothing; labels stay on top of both.
+ * [picker] then answers which structure is under a tap.
  */
 @Composable
 fun MeshOverlay(
@@ -67,9 +98,14 @@ fun MeshOverlay(
     settings: OverlaySettings,
     modifier: Modifier = Modifier,
     sceneColor: FloatArray? = null,
+    ar: ArCamera? = null,
+    onArLost: () -> Unit = {},
+    filament: Boolean = false,
+    picker: FilamentPicker? = null,
 ) {
     val context = LocalContext.current
-    val renderer = remember { MeshRenderer(context) }
+    val renderer = remember { MeshRenderer(context, ar) }
+    val arLost = rememberUpdatedState(onArLost)
     val labels = remember { loadLabels(context) }
     val glView = remember {
         GLSurfaceView(context).apply {
@@ -78,20 +114,33 @@ fun MeshOverlay(
             holder.setFormat(PixelFormat.TRANSLUCENT)
             setZOrderMediaOverlay(true)
             setRenderer(renderer)
-            renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
-        }
+            renderMode = if (ar != null) GLSurfaceView.RENDERMODE_CONTINUOUSLY else GLSurfaceView.RENDERMODE_WHEN_DIRTY
+        }.also { view -> renderer.displayRotation = { view.display?.rotation ?: android.view.Surface.ROTATION_0 } }
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_RESUME -> glView.onResume()
-                Lifecycle.Event.ON_PAUSE -> glView.onPause()
+                Lifecycle.Event.ON_RESUME -> {
+                    if (ar != null && !ar.resume()) arLost.value()
+                    glView.onResume()
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    // Stop drawing first: the GL thread must not ask a paused session for frames.
+                    glView.onPause()
+                    ar?.pause()
+                }
                 else -> {}
             }
         }
         lifecycle.addObserver(observer)
-        onDispose { lifecycle.removeObserver(observer) }
+        onDispose {
+            lifecycle.removeObserver(observer)
+            if (ar != null) {
+                glView.onPause()
+                ar.pause()
+            }
+        }
     }
 
     Box(modifier) {
@@ -99,16 +148,18 @@ fun MeshOverlay(
             factory = { glView },
             modifier = Modifier.fillMaxSize(),
             update = {
-                renderer.skeleton = skeleton
+                renderer.skeleton = if (filament) null else skeleton
                 renderer.settings = settings
                 if (sceneColor != null) renderer.sceneColor = sceneColor
-                // Animate at the display rate while there is something to draw; otherwise idle.
-                val animate = skeleton != null && !skeleton.isEmpty
+                // Animate at the display rate while there is something to draw (the camera image
+                // always is); otherwise idle.
+                val animate = ar != null || (!filament && skeleton != null && !skeleton.isEmpty)
                 val mode = if (animate) GLSurfaceView.RENDERMODE_CONTINUOUSLY else GLSurfaceView.RENDERMODE_WHEN_DIRTY
                 if (it.renderMode != mode) it.renderMode = mode
                 it.requestRender()
             },
         )
+        if (filament) FilamentAnatomy(skeleton, settings, Modifier.fillMaxSize(), picker)
         if (settings.showLabels && skeleton != null) MeshLabels(skeleton, labels, settings, Modifier.fillMaxSize())
     }
 }

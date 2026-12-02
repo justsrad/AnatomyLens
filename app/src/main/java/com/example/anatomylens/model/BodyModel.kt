@@ -70,4 +70,9 @@ data class TrackingFrame(
     val skeleton: Skeleton3D? = null,
     /** Average colour of the camera image (RGB, 0..1), used to light the 3D anatomy like the room. */
     val sceneColor: FloatArray? = null,
+    /** Where the upright image sits in the view, when the camera source knows (ARCore); null = centre-cropped. */
+    val toView: ViewTransform? = null,
 )
+
+/** Maps upright-image px to view px: scale, then shift. */
+class ViewTransform(val scale: Float, val dx: Float, val dy: Float)

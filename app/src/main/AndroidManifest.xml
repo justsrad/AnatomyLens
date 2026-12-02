@@ -4,6 +4,8 @@
 
     <uses-feature android:name="android.hardware.camera.any" />
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Required for Cloud Gemini Flash REST API requests in the AI Anatomy Tutor. -->
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <application
         android:allowBackup="true"
@@ -16,6 +18,17 @@
         android:theme="@style/Theme.AnatomyLens">
         <!-- 3D mode needs ARCore; the app falls back to the 2D overlay without it. -->
         <meta-data android:name="com.google.ar.core" android:value="optional" />
+        
+        <!-- FileProvider for sharing screenshots -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="com.example.anatomylens.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
         <activity
             android:name=".MainActivity"

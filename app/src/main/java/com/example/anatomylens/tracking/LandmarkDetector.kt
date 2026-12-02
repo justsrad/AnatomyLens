@@ -180,24 +180,36 @@ class LandmarkDetector(context: Context) {
     /**
      * Hand-or-foot decision over time. A hand is the default; calling it a foot takes several
      * foot-like frames in a row, and a few hand-like frames switch it straight back.
+     *
+     * Once it has clearly been a hand for a while it is "settled": a curled or foreshortened
+     * hand can measure like a foot for a few frames, so a settled hand stays drawn as a hand
+     * (no blank "unsure" frames) and only a long unbroken foot-like run turns it into a foot.
      */
     private class FootVote {
         private var lastMs = 0L
         private var foot = false
         private var footRun = 0
         private var handRun = 0
+        private var settledHand = false
 
         fun update(footLike: Boolean, timeMs: Long): Kind {
-            if (timeMs - lastMs > 600) { foot = false; footRun = 0; handRun = 0 }
+            if (timeMs - lastMs > 600) { foot = false; footRun = 0; handRun = 0; settledHand = false }
             lastMs = timeMs
             if (footLike) { footRun++; handRun = 0 } else { handRun++; footRun = 0 }
-            if (footRun >= 5) foot = true
+            if (footRun >= (if (settledHand) SETTLED_FOOT_FRAMES else FOOT_FRAMES)) { foot = true; settledHand = false }
             if (handRun >= 3) foot = false
+            if (!foot && handRun >= SETTLE_FRAMES) settledHand = true
             return when {
                 foot -> Kind.FOOT
-                footRun > 0 -> Kind.UNSURE
+                footRun > 0 && !settledHand -> Kind.UNSURE
                 else -> Kind.HAND
             }
+        }
+
+        private companion object {
+            const val FOOT_FRAMES = 5
+            const val SETTLE_FRAMES = 10
+            const val SETTLED_FOOT_FRAMES = 30
         }
     }
 

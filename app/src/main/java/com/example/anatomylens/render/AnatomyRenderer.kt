@@ -10,6 +10,12 @@ data class OverlaySettings(
     val showTendons: Boolean = true,
     val showLabels: Boolean = true,
     val opacity: Float = 0.8f,
+    /** 3D only: the anatomy casts a soft shadow on the body behind it. */
+    val showShadow: Boolean = true,
+    /** 3D with ARCore depth only: real things in front of the body hide the anatomy. */
+    val occlusion: Boolean = true,
+    /** Filament only: index into model.json "structures" of the structure drawn with the highlight tint; -1 = none. */
+    val selectedStructure: Int = -1,
 )
 
 /**

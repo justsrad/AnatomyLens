@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- External files directory -->
+    <external-path name="external_files" path="." />
+    
+    <!-- External pictures directory -->
+    <external-files-path name="external_files" path="Pictures/" />
+    
+    <!-- Cache directory -->
+    <cache-path name="cache" path="." />
+    
+    <!-- Files directory -->
+    <files-path name="files" path="." />
+</paths>

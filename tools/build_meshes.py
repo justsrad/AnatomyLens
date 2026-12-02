@@ -9,12 +9,14 @@ https://dbarchive.biosciencedbc.jp/data/bodyparts3d/LATEST/ (isa_BP3D_4.0_obj_99
 
 Output: app/src/main/assets/anatomy/model.bin + model.json (right half of the body plus
 midline structures; the app mirrors it for the left side). See ar/Rig.kt for the rig.
+Then run tools/export_bind.py to add the rest pose the Filament renderer needs to model.json.
 
 BodyParts3D axes: +x = body's left, +y = posterior, +z = up, millimetres.
 """
 import colorsys, json, os, re, struct, sys, zlib
 import numpy as np
 from bp3d_select import HEAD_NECK, load_index, read_obj
+from mesh_normals import split_normals
 
 # ---- rig segment ids (keep in sync with ar/Rig.kt)
 TORSO, UPPER_ARM, FOREARM, PALM, THUMB, INDEX, MIDDLE, RING, LITTLE, THIGH, CALF, FOOT, TORSO_MID = \
@@ -28,9 +30,10 @@ UP = np.array([0.0, 0.0, 1.0])
 FINGERS = [("thumb", THUMB), ("index finger", INDEX), ("middle finger", MIDDLE), ("ring finger", RING), ("little finger", LITTLE)]
 CARPALS = ["scaphoid", "lunate", "triquetral", "pisiform", "trapezium", "trapezoid", "capitate", "hamate"]
 
-# model.bin vertex (44 bytes). Keep in sync with render/MeshRenderer.kt.
+# model.bin vertex (44 bytes). Keep in sync with render/MeshRenderer.kt and render/filament/AnatomyMeshData.kt.
+# `id` is the structure's index in model.json "structures" (one BodyParts3D part each).
 VERTEX = [("p", "<f4", 3), ("p2", "<f4", 3), ("fibre", "<f4"), ("n", "i1", 3), ("seg", "u1"), ("n2", "i1", 3), ("seg2", "u1"),
-          ("c", "u1", 3), ("t", "u1"), ("w2", "u1"), ("ao", "u1"), ("pad", "u1", 2)]
+          ("c", "u1", 3), ("t", "u1"), ("w2", "u1"), ("ao", "u1"), ("id", "<u2")]
 
 # Structures that get an on-screen label: (substring of BodyParts3D name, label). First match wins.
 LABELS = [
@@ -45,7 +48,7 @@ LABELS = [
     ("lateral head of right triceps", "Triceps brachii"), ("brachialis", "Brachialis"),
     ("brachioradialis", "Brachioradialis"), ("flexor carpi radialis", "Flexor carpi radialis"),
     ("humeral head of right flexor carpi ulnaris", "Flexor carpi ulnaris"), ("palmaris longus", "Palmaris longus"),
-    ("flexor digitorum superficialis", "Flexor digitorum superficialis"), ("extensor digitorum", "Extensor digitorum"),
+    ("flexor digitorum superficialis", "Flexor digitorum superficialis"), ("right extensor digitorum$", "Extensor digitorum"),
     ("extensor carpi ulnaris", "Extensor carpi ulnaris"), ("extensor carpi radialis longus", "Extensor carpi radialis"),
     ("humeral head of right pronator teres", "Pronator teres"), ("abductor pollicis brevis", "Thenar muscles"),
     ("abductor digiti minimi of right hand", "Hypothenar muscles"), ("flexor retinaculum", "Flexor retinaculum"),
@@ -304,7 +307,8 @@ def main():
                  "interosseous membrane of right forearm", "interosseous membrane of right leg", "linea alba"]:
         for fj in el.get(name, ()):
             kinds[fj] = TENDON
-    for fj in el["bone organ"] | el["costal cartilage"]:
+    # The sternum is filed as three zones (manubrium, body, xiphoid process), not as a bone organ.
+    for fj in el["bone organ"] | el["costal cartilage"] | el["manubrium"] | el["body of sternum"] | el["xiphoid process"]:
         kinds[fj] = BONE
     arm_muscles = el["muscle of free upper limb"] | el["set of dorsal interossei of right hand"] | el["set of palmar interossei of right hand"]
     leg_muscles = el["muscle of free lower limb"]
@@ -424,7 +428,10 @@ def main():
         v, f = decimate(v, f, cell)
         if len(f) == 0:
             continue
-        n = vertex_normals(v, f)
+        # Decimation welds the two faces of thin structures together; split those vertices so
+        # each surface keeps its own normal (see mesh_normals.py).
+        src, f, n = split_normals(v, f)
+        v = v[src]
         d = None
         if seg is not None:
             vseg = np.full(len(v), seg)
@@ -435,6 +442,11 @@ def main():
         tissue = np.full(len(v), kind)
         if kind == MUSCLE:
             tissue[tendon_mask(v, f)] = TENDON
+            # Forearm (calf) muscles that reach the hand (foot) are all tendon past the wrist (ankle).
+            if chain is ARM_CHAIN and (vseg == FOREARM).any():
+                tissue[(vseg >= PALM) & (vseg < THIGH)] = TENDON
+            elif chain is LEG_CHAIN and (vseg == CALF).any():
+                tissue[vseg == FOOT] = TENDON
 
         local = np.zeros_like(v)
         nloc = np.zeros_like(v)
@@ -468,9 +480,11 @@ def main():
     bake_occlusion(out)
     tendon_rgb = np.array([0.91, 0.90, 0.84])
     labels = []
+    structures = []
     used = set()
     vb, ib, base = [], [], 0
-    for m in out:
+    for sid, m in enumerate(out):
+        structures.append(dict(id=sid, name=m["name"], kind=int(m["kind"]), bp3d=m["fj"]))
         col = np.tile(colour(m), (len(m["v"]), 1))
         col[(m["tissue"] == TENDON) & (m["kind"] == MUSCLE)] = tendon_rgb
         rec = np.zeros(len(m["v"]), dtype=VERTEX)
@@ -485,13 +499,16 @@ def main():
         rec["fibre"] = m["fibre"]
         rec["c"] = np.round(col * 255)
         rec["t"] = m["tissue"]
+        rec["id"] = sid
         vb.append(rec)
         ib.append((m["f"] + base).astype("<u4"))
         base += len(m["v"])
 
         for li, (sub, text) in enumerate(LABELS):
             # Bone labels only match bones ("ulna" must not match flexor carpi ulnaris).
-            if sub in m["low"] and text not in used and (li < BONE_LABELS) == (m["kind"] == BONE):
+            # A key ending in "$" must end the name ("extensor digitorum$" is not "... longus").
+            found = m["low"].endswith(sub[:-1]) if sub.endswith("$") else sub in m["low"]
+            if found and text not in used and (li < BONE_LABELS) == (m["kind"] == BONE):
                 used.add(text)
                 # Anchor on the surface, at the outermost point of the middle of the structure.
                 s = np.bincount(m["seg"]).argmax()
@@ -521,6 +538,7 @@ def main():
         restLengthMm={str(s): round(float(fr.length), 2) for s, fr in frames.items()},
         torsoHalfWidthRatio=round(float(abs(shoulder[0] - mid_x) / frames[TORSO].length), 4),
         labels=labels,
+        structures=structures,
     )
     json.dump(meta, open(os.path.join(dst, "model.json"), "w"), indent=1)
     print(f"{len(out)} structures, {len(V)} vertices, {len(I) // 3} triangles, {os.path.getsize(os.path.join(dst, 'model.bin')) / 1e6:.1f} MB")
