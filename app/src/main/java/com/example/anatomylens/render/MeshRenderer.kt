@@ -502,10 +502,15 @@ class MeshRenderer(context: Context, private val ar: ArCamera? = null) : GLSurfa
                 return mix(mix(mix(hash(i), hash(i + vec3(1, 0, 0)), f.x), mix(hash(i + vec3(0, 1, 0)), hash(i + vec3(1, 1, 0)), f.x), f.y),
                            mix(mix(hash(i + vec3(0, 0, 1)), hash(i + vec3(1, 0, 1)), f.x), mix(hash(i + vec3(0, 1, 1)), hash(i + vec3(1, 1, 1)), f.x), f.y), f.z);
             }
-            // Stripes that fade out before they get finer than a pixel (no moire at a distance).
-            float stripes(float x, float freq) {
-                float s = 0.5 + 0.5 * sin(x * freq + 1.7 * sin(x * freq * 0.13));
-                return mix(0.5, s, clamp(1.0 - fwidth(x * freq) * 0.6, 0.0, 1.0));
+            float ridged(vec3 x) {
+                return 1.0 - abs(2.0 * noise(x) - 1.0);
+            }
+            // Plump convex fascicle bundle profile with narrow connective clefts, anti-aliased via fwidth.
+            float fascicles(float x, float warp, float freq) {
+                float a = x * freq + 1.8 * warp;
+                float s = sin(a + 1.45 * sin(a * 0.14));
+                float arch = clamp((sqrt(s * s + 0.025) - 0.158) / 0.854, 0.0, 1.0);
+                return mix(0.58, arch, clamp(1.0 - fwidth(a) * 0.55, 0.0, 1.0));
             }
             // Tilts the normal by the slope of a height value (bump mapping from screen derivatives).
             vec3 bump(vec3 n, float height, float strength) {
@@ -549,8 +554,10 @@ class MeshRenderer(context: Context, private val ar: ArCamera? = null) : GLSurfa
                 if (n.z > 0.0) n = -n;                          // shade whichever face we see
                 vec3 v = vec3(0.0, 0.0, -1.0);                  // towards the camera
                 vec3 albedo = pow(vColor, vec3(2.2));           // work in linear light
-                float patchy = noise(vLocal * 0.11);            // slow colour variation
-                float grain = noise(vLocal * 1.4);              // fine surface grain
+                float patchy = noise(vLocal * 0.085);           // macro perfusion / mineral variation
+                float warp = noise(vLocal * 0.28);              // organic fascicle waviness
+                float fasciaPatch = noise(vLocal * 0.042);      // epimysial silver-skin sheet coverage
+                float grain = noise(vLocal * 2.2);              // fine tissue grain
                 float roughness;     // base layer
                 float coat;          // strength of the thin wet film on top (clear coat)
                 float scatter;       // how far light wraps round (subsurface scattering)
@@ -558,39 +565,61 @@ class MeshRenderer(context: Context, private val ar: ArCamera? = null) : GLSurfa
                 float cavity;        // small-scale occlusion in grooves and pits
 
                 if (muscle) {
-                    // Living skeletal muscle: deep red, darker in the grooves between fascicles,
-                    // under a glossy wet film (fascia / perimysium).
-                    float fibres = 0.6 * stripes(vFibre, 2.3) + 0.4 * stripes(vFibre, 6.1);
-                    albedo *= vec3(0.62, 0.42, 0.40) * mix(0.45, 1.0, fibres) * mix(0.75, 1.1, patchy);
-                    n = bump(n, fibres + 0.35 * grain, 1.6);
-                    roughness = 0.40 + 0.14 * grain;
-                    coat = 0.9;
-                    scatter = 0.5;
-                    sss = vec3(0.70, 0.10, 0.06);
-                    cavity = mix(0.55, 1.0, fibres);
+                    // Living skeletal muscle: plump arterial-to-venous fascicles, perimysial septa,
+                    // translucent epimysial silver fascia, and fine branching micro-vessels.
+                    float f1 = fascicles(vFibre, warp, 2.1);
+                    float f2 = fascicles(vFibre, warp * 1.4, 6.4);
+                    float fibres = 0.68 * f1 + 0.32 * f2;
+                    float septa = smoothstep(0.24, 0.03, f1) * 0.45 * clamp(1.0 - fwidth(vFibre * 2.1) * 0.7, 0.0, 1.0);
+                    float epimysium = smoothstep(0.56, 0.84, fasciaPatch + 0.16 * (grain - 0.5)) * 0.34;
+                    float vessel = pow(ridged(vLocal * vec3(0.55, 0.55, 0.22) + vec3(warp * 0.3)), 7.0)
+                        * clamp(1.0 - fwidth(vLocal.x * 0.55) * 0.8, 0.0, 1.0);
+
+                    albedo *= vec3(0.78, 0.44, 0.40) * mix(0.42, 1.08, fibres) * mix(0.76, 1.14, patchy);
+                    albedo *= mix(1.0, 0.52, vessel * 0.65);
+                    albedo = mix(albedo, vec3(0.58, 0.30, 0.28), septa);
+                    albedo = mix(albedo, vec3(0.72, 0.56, 0.53), epimysium);
+
+                    n = bump(n, fibres + 0.30 * grain, 1.6);
+                    roughness = 0.36 + 0.14 * grain - 0.08 * epimysium;
+                    coat = 0.92;
+                    scatter = 0.55;
+                    sss = vec3(0.76, 0.10, 0.06);
+                    cavity = mix(0.50, 1.0, fibres);
                 } else if (!bone) {
-                    // Tendon and aponeurosis: dense collagen, silvery-white with a pearly sheen.
-                    float fibres = stripes(vFibre, 5.0);
-                    albedo = mix(albedo, vec3(0.78, 0.76, 0.68), 0.3) * mix(0.80, 1.0, fibres);
-                    n = bump(n, fibres + 0.2 * grain, 0.8);
-                    roughness = 0.32 + 0.10 * grain;
-                    coat = 0.6;
+                    // Dense collagen tendon & aponeurosis: warm ivory cords + longitudinal crimp shimmer.
+                    float cords = 0.64 * fascicles(vFibre, warp * 0.7, 5.2) + 0.36 * fascicles(vFibre, warp * 1.1, 13.5);
+                    float crimp = 0.5 + 0.5 * sin(dot(vLocal, vec3(0.35, 0.35, 0.75)) * 1.9);
+                    float crimpMod = mix(0.95, 0.89 + 0.14 * crimp, clamp(1.0 - fwidth(vLocal.z * 1.9) * 0.7, 0.0, 1.0));
+                    albedo = mix(albedo, vec3(0.84, 0.80, 0.71), 0.58) * mix(0.76, 1.06, cords) * crimpMod;
+                    n = bump(n, cords + 0.2 * grain, 0.8);
+                    roughness = 0.28 + 0.09 * grain;
+                    coat = 0.72;
                     scatter = 0.45;
-                    sss = vec3(0.45, 0.30, 0.22);
-                    cavity = mix(0.8, 1.0, fibres);
+                    sss = vec3(0.48, 0.32, 0.22);
+                    cavity = mix(0.78, 1.0, cords);
                 } else {
-                    // Bone: warm ivory, mottled and pitted, satin rather than glossy.
-                    float pits = noise(vLocal * 3.1);
-                    albedo *= vec3(0.92, 0.84, 0.68) * mix(0.70, 1.0, patchy) * mix(0.85, 1.0, pits);
-                    n = bump(n, 0.6 * pits + 0.4 * grain, 0.6);
-                    roughness = 0.55 + 0.20 * grain;
-                    coat = 0.12;
-                    scatter = 0.25;
-                    sss = vec3(0.40, 0.24, 0.12);
-                    cavity = mix(0.8, 1.0, pits);
+                    // Cortical bone (Haversian grain + micro-pores) vs hyaline costal cartilage.
+                    float cartilage = smoothstep(-0.02, 0.05, vColor.b - vColor.r);
+                    float haversian = noise(vLocal * vec3(2.2, 2.2, 0.55));
+                    float pores = noise(vLocal * 3.8) * 0.65 + noise(vLocal * 8.5) * 0.35;
+                    float poreMask = smoothstep(0.38, 0.16, pores) * clamp(1.0 - fwidth(vLocal.x * 3.8) * 0.6, 0.0, 1.0);
+                    vec3 boneColor = albedo * vec3(0.95, 0.87, 0.71) * mix(0.74, 1.06, patchy) * mix(0.86, 1.04, haversian);
+                    boneColor = mix(boneColor, boneColor * vec3(0.76, 0.62, 0.50), poreMask * 0.45);
+                    vec3 cartilageColor = mix(albedo, vec3(0.68, 0.78, 0.83), 0.42) * mix(0.88, 1.06, patchy);
+
+                    albedo = mix(boneColor, cartilageColor, cartilage);
+                    n = bump(n, (0.65 * pores + 0.35 * haversian) * (1.0 - cartilage), 0.7);
+                    roughness = mix(0.52 + 0.18 * haversian, 0.24 + 0.07 * grain, cartilage);
+                    coat = mix(0.16, 0.70, cartilage);
+                    scatter = mix(0.28, 0.40, cartilage);
+                    sss = mix(vec3(0.42, 0.24, 0.12), vec3(0.26, 0.36, 0.42), cartilage);
+                    cavity = mix(mix(0.72, 1.0, pores), 0.95, cartilage);
                 }
 
                 float ao = vAo * vAo * cavity;
+                // Colored multi-scatter AO so vascular flesh creases warm toward deep crimson.
+                vec3 aoTint = bone ? pow(vec3(ao), vec3(0.72, 0.88, 1.05)) : pow(vec3(ao), vec3(0.60, 1.10, 1.22));
                 vec3 l = normalize(uKeyDir);
                 vec3 h = normalize(l + v);
                 float nl = dot(n, l);
@@ -640,7 +669,7 @@ class MeshRenderer(context: Context, private val ar: ArCamera? = null) : GLSurfa
                 vec3 reflection = environment(r) * fresnel * (1.0 - roughness) * 1.2 * under
                     + environment(r) * fresnel * coat * 1.4;
 
-                vec3 c = (ambient + reflection) * ao + direct * mix(0.35, 1.0, ao);
+                vec3 c = (ambient + reflection) * aoTint + direct * mix(vec3(0.35), vec3(1.0), aoTint);
                 c = pow(toneMap(c), vec3(1.0 / 2.2));
                 // Premultiplied alpha: the surface is composited over the camera preview.
                 fragColor = vec4(c * uOpacity * seen, uOpacity * seen);

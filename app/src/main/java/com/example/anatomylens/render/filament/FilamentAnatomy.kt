@@ -18,6 +18,7 @@ import com.example.anatomylens.ar.Rig
 import com.example.anatomylens.ar.SegmentPose
 import com.example.anatomylens.ar.Skeleton3D
 import com.example.anatomylens.render.OverlaySettings
+import com.google.android.filament.AgxToneMapper
 import com.google.android.filament.Camera
 import com.google.android.filament.ColorGrading
 import com.google.android.filament.Engine
@@ -27,7 +28,6 @@ import com.google.android.filament.MaterialInstance
 import com.google.android.filament.Renderer
 import com.google.android.filament.Scene
 import com.google.android.filament.SwapChain
-import com.google.android.filament.ToneMapper
 import com.google.android.filament.View
 import com.google.android.filament.Viewport
 import com.google.android.filament.android.UiHelper
@@ -43,9 +43,11 @@ import kotlin.math.max
  * the camera surface, below labels and controls, and [OverlaySettings.opacity] is simply the
  * view's alpha. The anatomy itself is opaque, which lets Filament hide its insides.
  *
- * The look is the atlas style: one key light fixed to the camera and a flat ambient fill
- * ([AnatomyLighting]), no shadows, no screen-space occlusion, no tone mapping. It does not
- * follow the room's light or hide behind real things (ARCore depth) the way MeshRenderer does.
+ * The look uses physically based surgical studio lighting ([AnatomyLighting]): a 3-point
+ * key/fill/rim light rig with a procedural HDR reflection cubemap, AgX filmic tone mapping, and
+ * temporal dithering so wet muscle fascia, collagen tendons, costal cartilage, and living bone
+ * keep lifelike specular highlights without harsh clipping. It does not follow the room's light
+ * or hide behind real things (ARCore depth) the way MeshRenderer does.
  */
 /** A handle the screen keeps to ask the Filament anatomy what lies under a tap. */
 class FilamentPicker {
@@ -102,8 +104,8 @@ internal class FilamentAnatomyView(context: Context) : Choreographer.FrameCallba
 
     var skeleton: Skeleton3D? = null
     var settings = OverlaySettings()
-    /** Linear RGB multiplied over the selected structure's base colour. */
-    var highlightTint = floatArrayOf(1.6f, 1.3f, 0.5f)
+    /** Warm spotlight linear RGB multiplied over the selected structure while preserving surface detail. */
+    var highlightTint = floatArrayOf(1.30f, 1.12f, 0.62f)
 
     private val engine: Engine
     private val renderer: Renderer
@@ -148,11 +150,16 @@ internal class FilamentAnatomyView(context: Context) : Choreographer.FrameCallba
             clear = true
             clearColor = doubleArrayOf(0.0, 0.0, 0.0, 0.0)
         })
-        // No tone mapping (Filament's default would be ACES) and no dithering: no post-processing
-        // beyond the sRGB output transfer and the MSAA resolve.
-        colorGrading = ColorGrading.Builder().toneMapper(ToneMapper.Linear()).build(engine)
+        // AgX Punchy filmic tone mapping compresses bright wet-tissue specular highlights smoothly
+        // without hue shifting, while gentle contrast/vibrance enhances muscle-to-bone separation.
+        val agx = AgxToneMapper(AgxToneMapper.AgxLook.PUNCHY)
+        colorGrading = ColorGrading.Builder()
+            .toneMapper(agx)
+            .contrast(1.05f)
+            .vibrance(1.06f)
+            .build(engine)
         view.setColorGrading(colorGrading)
-        view.setDithering(View.Dithering.NONE)
+        view.setDithering(View.Dithering.TEMPORAL)
         view.setMultiSampleAntiAliasingOptions(View.MultiSampleAntiAliasingOptions().apply {
             enabled = true
             sampleCount = 4
