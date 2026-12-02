@@ -3,8 +3,8 @@
     <!-- External files directory -->
     <external-path name="external_files" path="." />
     
-    <!-- External pictures directory -->
-    <external-files-path name="external_files" path="Pictures/" />
+    <!-- App-specific external pictures directory (unique name required by FileProvider) -->
+    <external-files-path name="external_pictures" path="Pictures/" />
     
     <!-- Cache directory -->
     <cache-path name="cache" path="." />

@@ -9,6 +9,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
@@ -30,6 +31,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -44,6 +46,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -58,6 +61,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -65,6 +69,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -219,7 +224,11 @@ private fun AnatomyCamera() {
     val structureInfoList = remember { loadStructureInfo(context) }
 
     // --- Gemini AI Anatomy Tutor & Smart 3D Auto-Zoom state
+    val localView = LocalView.current
     val coroutineScope = rememberCoroutineScope()
+    var isTakingScreenshot by remember { mutableStateOf(false) }
+    var hideChromeForCapture by remember { mutableStateOf(false) }
+    val shutterFlashAlpha = remember { Animatable(0f) }
     var spatialIndex by remember { mutableStateOf<AnatomySpatialIndex?>(null) }
     LaunchedEffect(Unit) {
         spatialIndex = withContext(Dispatchers.IO) { AnatomySpatialIndex.load(context) }
@@ -320,6 +329,55 @@ private fun AnatomyCamera() {
             showMuscles = true,
             showTendons = true,
         )
+    }
+
+    /**
+     * Captures the camera + 3D anatomy view without control sheets, flashes a brief shutter
+     * effect, saves the PNG to Photos (`Pictures/AnatomyLens`), and offers a Share action.
+     */
+    val takeScreenshot: () -> Unit = captureAction@{
+        if (isTakingScreenshot) return@captureAction
+        coroutineScope.launch {
+            isTakingScreenshot = true
+            try {
+                // Hide control panels for one rendered frame so the captured photo stays clean.
+                hideChromeForCapture = true
+                withFrameNanos { }
+
+                val captureGl = ar != null || (use3D && !useFilament)
+                val savedUri = ScreenshotUtils.captureAndSaveScreenshot(
+                    context = context,
+                    composeView = localView,
+                    captureGlSurface = captureGl,
+                )
+                hideChromeForCapture = false
+
+                // Brief camera shutter flash animation on top of the viewport.
+                launch {
+                    shutterFlashAlpha.snapTo(0.65f)
+                    shutterFlashAlpha.animateTo(0f, tween(durationMillis = 220))
+                }
+
+                if (savedUri != null) {
+                    val result = snackbarHostState.showSnackbar(
+                        message = "Screenshot saved to Photos",
+                        actionLabel = "Share",
+                        duration = SnackbarDuration.Short,
+                    )
+                    if (result == SnackbarResult.ActionPerformed) {
+                        ScreenshotUtils.shareUri(context, savedUri)
+                    }
+                } else {
+                    snackbarHostState.showSnackbar(
+                        message = "Could not capture screenshot",
+                        duration = SnackbarDuration.Short,
+                    )
+                }
+            } finally {
+                hideChromeForCapture = false
+                isTakingScreenshot = false
+            }
+        }
     }
 
     /** Sends a question to Gemini AI, zooming immediately on local match and refining on reply. */
@@ -474,12 +532,8 @@ private fun AnatomyCamera() {
         }
     }
 
-    // Wrap main content with SnackbarHost for ARCore availability messages
+    // Wrap main content with SnackbarHost rendered on top of the camera/3D viewport.
     Box(Modifier.fillMaxSize()) {
-        SnackbarHost(
-            hostState = snackbarHostState,
-            modifier = Modifier.align(Alignment.TopCenter).padding(top = 8.dp)
-        )
         Box(Modifier.fillMaxSize().onSizeChanged { viewSize = it }) {
             val sceneColor = if (manual) null else frame.sceneColor
             when (arState) {
@@ -536,51 +590,72 @@ private fun AnatomyCamera() {
             )
         }
 
-        StatusPill(
-            text = when {
-                aiFocusActive && spinMode && use3D -> "AI Focus: drag to spin 3D • pinch to zoom"
-                manual && spinMode && use3D -> "Spin: drag across to turn it round, along to tilt"
-                manual -> "Manual: drag, pinch and twist to line the guide up"
-                parts.isEmpty() -> "Looking for a body…"
-                else -> "Tracking " + parts.map { it.part.label.lowercase() }.distinct().joinToString(", ")
-            },
-            modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 8.dp),
-        )
+        if (!hideChromeForCapture) {
+            StatusPill(
+                text = when {
+                    aiFocusActive && spinMode && use3D -> "AI Focus: drag to spin 3D • pinch to zoom"
+                    manual && spinMode && use3D -> "Spin: drag across to turn it round, along to tilt"
+                    manual -> "Manual: drag, pinch and twist to line the guide up"
+                    parts.isEmpty() -> "Looking for a body…"
+                    else -> "Tracking " + parts.map { it.part.label.lowercase() }.distinct().joinToString(", ")
+                },
+                modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 8.dp),
+            )
 
-        // One-tap pill to exit AI Focus mode and return to live camera body tracking.
-        if (aiFocusActive) {
-            Surface(
-                color = Color(0xD9101418),
-                contentColor = Color(0xFF7FDBFF),
-                shape = RoundedCornerShape(50),
-                onClick = exitAiFocus,
+            // Top-right quick actions: quick screenshot camera button + optional Live AR return pill.
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .statusBarsPadding()
                     .padding(top = 52.dp, end = 12.dp),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                if (aiFocusActive) {
+                    Surface(
+                        color = Color(0xD9101418),
+                        contentColor = Color(0xFF7FDBFF),
+                        shape = RoundedCornerShape(50),
+                        onClick = exitAiFocus,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Videocam,
+                                contentDescription = "Back to Live AR",
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("Live AR", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+
+                // Quick shutter button stays accessible even when controls are hidden or chat is open.
+                Surface(
+                    color = Color(0xD9101418),
+                    contentColor = Color.White,
+                    shape = RoundedCornerShape(50),
+                    onClick = takeScreenshot,
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Videocam,
-                        contentDescription = "Back to Live AR",
-                        modifier = Modifier.size(16.dp),
+                        imageVector = Icons.Default.PhotoCamera,
+                        contentDescription = "Take Screenshot",
+                        modifier = Modifier.padding(8.dp).size(18.dp),
                     )
-                    Spacer(Modifier.width(6.dp))
-                    Text("Live AR", style = MaterialTheme.typography.labelMedium)
                 }
             }
         }
 
         structureNames.getOrNull(settings.selectedStructure)?.takeIf { use3D && useFilament }?.let { name ->
-            // Place the highlighted structure pill at TopStart when Live AR sits at TopEnd to prevent overlap.
+            // Place the highlighted structure pill at TopStart when top-end action pills are visible.
             StatusPill(
                 text = name,
                 modifier = if (aiFocusActive) {
                     Modifier.align(Alignment.TopStart).statusBarsPadding()
-                        .padding(top = 52.dp, start = 12.dp, end = 112.dp)
+                        .padding(top = 52.dp, start = 12.dp, end = 156.dp)
                 } else {
                     Modifier.align(Alignment.TopCenter).statusBarsPadding()
                         .padding(top = if (showFallbackHint && nothingTracked) 104.dp else 52.dp)
@@ -589,7 +664,7 @@ private fun AnatomyCamera() {
         }
 
         // Non-blocking fallback offer; never switches mode by itself.
-        if (showFallbackHint && nothingTracked) {
+        if (!hideChromeForCapture && showFallbackHint && nothingTracked) {
             Surface(
                 color = Color(0xD9101418), contentColor = Color.White, shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 52.dp, start = 24.dp, end = 24.dp),
@@ -604,8 +679,8 @@ private fun AnatomyCamera() {
             }
         }
 
-        // Structure info panel - shown when a structure is tapped (hidden while expanded chat is open)
-        if (!chatOpen || chatMinimized) {
+        // Structure info panel - shown when a structure is tapped (hidden while expanded chat is open or capturing)
+        if (!hideChromeForCapture && (!chatOpen || chatMinimized)) {
             selectedStructureId.takeIf { it >= 0 }?.let { id ->
                 getStructureInfoById(structureInfoList, id)?.let { structureInfo ->
                     StructureInfoPanel(
@@ -628,7 +703,7 @@ private fun AnatomyCamera() {
         }
 
         // Show manual controls sheet when chat is closed; otherwise show the Gemini chat overlay.
-        if (!chatOpen) {
+        if (!hideChromeForCapture && !chatOpen) {
             ExtendedFloatingActionButton(
                 onClick = {
                     chatOpen = true
@@ -713,29 +788,28 @@ private fun AnatomyCamera() {
                         )
                     }
                     
-                    // Screenshot button
-                    // Note: Full screenshot implementation requires accessing the Android View
-                    // For now, this button is a placeholder that demonstrates the feature location
+                    // Screenshot button: captures camera + 3D/2D anatomy + labels and saves to Photos.
                     Button(
-                        onClick = { 
-                            // In a full implementation, you would:
-                            // 1. Access the root Android View (not Compose)
-                            // 2. Use View.getDrawingCache() or ViewCapture
-                            // 3. Share using ScreenshotUtils.shareImage()
-                            // For this demo, we'll just show a message
-                        },
+                        onClick = takeScreenshot,
+                        enabled = !isTakingScreenshot,
                         modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = MaterialTheme.colorScheme.primaryContainer,
                             contentColor = MaterialTheme.colorScheme.onPrimaryContainer
                         )
                     ) {
-                        Text("Take Screenshot")
+                        Icon(
+                            imageVector = Icons.Default.PhotoCamera,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(if (isTakingScreenshot) "Saving…" else "Take Screenshot")
                     }
                 }
             }
         }
-        } else {
+        } else if (!hideChromeForCapture) {
             GeminiChatSheet(
                 messages = messages,
                 isThinking = isAiThinking,
@@ -758,6 +832,24 @@ private fun AnatomyCamera() {
             )
         }
         }
+
+        // Camera shutter flash overlay shown briefly after a screenshot completes.
+        if (shutterFlashAlpha.value > 0.01f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.White.copy(alpha = shutterFlashAlpha.value))
+            )
+        }
+
+        // Rendered last so ARCore notices and Screenshot "Saved / Share" banners stay on top.
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 8.dp),
+        )
     }
 }
 
